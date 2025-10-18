@@ -5,6 +5,7 @@ import torch.cuda.nvtx as nvtx
 from statistics import mean
 from typing import Callable
 from tqdm import tqdm
+from contextlib import nullcontext
 
 import cs336_basics
 from cs336_basics.models.model import TransformerLM
@@ -41,23 +42,28 @@ def random_data(batch_num:int, batch_size: int, context_length: int, vocab_size:
     else:
         return torch.randint(0, vocab_size, (batch_num, batch_size, context_length), device='cpu')
 
-def one_step_with_backward(model: torch.nn.Module, optimizer: torch.optim.Optimizer, input: torch.Tensor):
-    model.train()
-    with nvtx.range("forward pass"):
-        output = model(input)
-    with nvtx.range("loss computation"):
-        loss = output.sum()
-    with nvtx.range("backward pass"):
-        loss.backward()
-    with nvtx.range("optimizer step"):
-        optimizer.step()
-    with nvtx.range("zero grad"):
-        model.zero_grad()
+def one_step_with_backward(model: torch.nn.Module, optimizer: torch.optim.Optimizer, input: torch.Tensor, training_config: TrainingConfig):
+    mixed_context = torch.autocast(device_type=training_config.device.type, dtype=training_config.mixed_precision_dtype) if training_config.is_use_mixed_precision else nullcontext()
 
-def one_step_without_backward(model: torch.nn.Module, input: torch.Tensor):
-    model.eval()
-    with torch.no_grad():
-        model(input)
+    with mixed_context:
+        model.train()
+        with nvtx.range("forward pass"):
+            output = model(input)
+        with nvtx.range("loss computation"):
+            loss = output.sum()
+        with nvtx.range("backward pass"):
+            loss.backward()
+        with nvtx.range("optimizer step"):
+            optimizer.step()
+        with nvtx.range("zero grad"):
+            model.zero_grad()
+
+def one_step_without_backward(model: torch.nn.Module, input: torch.Tensor, training_config: TrainingConfig):
+    mixed_context = torch.autocast(device_type=training_config.device.type, dtype=training_config.mixed_precision_dtype) if training_config.is_use_mixed_precision else nullcontext()
+    with mixed_context:
+        model.eval()
+        with torch.no_grad():
+            model(input)
 
 
 # 两种模式，一种只测试forward，一种测试forward+backward
@@ -69,13 +75,14 @@ def benchmark_model(training_config: TrainingConfig, measure_backward: bool = Fa
     
     input = random_data(num_warmups + num_trials, training_config.batch_size, training_config.context_length, training_config.vocab_size, training_config.device)
     print("Random input data generated.")
+
     with nvtx.range("Warmup Steps"):
         for i in tqdm(range(num_warmups), desc="Warming up"):
             with nvtx.range(f"{i}th warmup step"):
                 if measure_backward:
-                    one_step_with_backward(model, optimizer, input[i])
+                    one_step_with_backward(model, optimizer, input[i], training_config)
                 else:
-                    one_step_without_backward(model, input[i])
+                    one_step_without_backward(model, input[i], training_config)
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
     
@@ -86,9 +93,9 @@ def benchmark_model(training_config: TrainingConfig, measure_backward: bool = Fa
                 start_time = timeit.default_timer()
                 
                 if measure_backward:
-                    one_step_with_backward(model, optimizer, input[i])
+                    one_step_with_backward(model, optimizer, input[i], training_config)
                 else:
-                    one_step_without_backward(model, input[i])
+                    one_step_without_backward(model, input[i], training_config)
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
 
@@ -111,6 +118,8 @@ if __name__ == "__main__":
     parser.add_argument("--measure_backward", action='store_true', help="是否测量 backward")
     parser.add_argument("--num_warmups", type=int, default=5, help="warmup 次数")
     parser.add_argument("--num_trials", type=int, default=10, help="benchmark 试次数")
+    parser.add_argument("--use_mixed_precision", action='store_true', help="是否使用混合精度")
+    parser.add_argument("--mixed_precision_dtype", type=str, default="bfloat16", help="混合精度数据类型，float16 或 bfloat16")
     args = parser.parse_args()
     # Size d_model d_ff num_layers num_heads small 768 3072 12 12 medium 1024 4096 24 16 large 1280 5120 36 20 xl 1600 6400 48 25 2.7B 2560 10240 32 32
     if args.model_size == "small":
@@ -146,7 +155,9 @@ if __name__ == "__main__":
         num_heads=args.num_heads,
         batch_size=4,
         context_length=args.context_length,
-        # is_compile=False,
+        is_use_mixed_precision=args.use_mixed_precision,
+        mixed_precision_dtype=torch.float16 if args.mixed_precision_dtype == "float16" else torch.bfloat16,
+        is_compile=False,
     )
 
     print("Benchmarking with config:", training_config, "measure_backward:", args.measure_backward, "num_warmups:", args.num_warmups, "num_trials:", args.num_trials)

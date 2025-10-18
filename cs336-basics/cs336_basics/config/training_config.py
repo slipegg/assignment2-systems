@@ -30,6 +30,8 @@ class TrainingConfig():
     context_length: int = 256
     gradient_clipping_max_norm: float  = 1.0
     is_compile: bool = True  # use torch.compile or not
+    is_use_mixed_precision: bool = False  # use mixed precision training or not
+    mixed_precision_dtype: torch.dtype = torch.bfloat16  # mixed precision dtype
 
     # evaluation
     enable_eval: bool = True
