@@ -1,6 +1,7 @@
 import torch
-import torch.nn as nn
 import math
+import torch.nn as nn
+import torch.cuda.nvtx as nvtx
 
 from einops import einsum, rearrange
 from jaxtyping import Float, Int
@@ -141,6 +142,23 @@ def scaled_dot_product_attention(
     attention = softmax(score, dim=-1)
     return einsum(attention, V, "... seq_len seq_len_k, ... seq_len_k d_v -> ... seq_len d_v")
 
+@nvtx.range("scaled dot product attention") 
+def annotated_scaled_dot_product_attention(
+        Q: Float[torch.Tensor, "... seq_len d_k"],
+        K: Float[torch.Tensor, "... seq_len d_k"],
+        V: Float[torch.Tensor, "... seq_len d_v"],
+        mask: Float[torch.Tensor, "... seq_len seq_len"] | None = None
+) -> Float[torch.Tensor, "... d_v"]:
+    d_k = Q.shape[-1]
+    with nvtx.range("computing attention scores"):
+        score = einsum(Q, K, "... seq_len d_k, ... seq_len_k d_k -> ... seq_len seq_len_k") / math.sqrt(d_k)
+    if mask is not None:
+        score = score.masked_fill(mask == 0, float('-inf'))
+    with nvtx.range("computing softmax"):
+        attention = softmax(score, dim=-1)
+    with nvtx.range("final matmul"):
+        res = einsum(attention, V, "... seq_len seq_len_k, ... seq_len_k d_v -> ... seq_len d_v")
+    return res
 
 class MultiheadSelfAttention(torch.nn.Module):
     def __init__(self, d_model: int, num_heads: int, 
@@ -168,24 +186,29 @@ class MultiheadSelfAttention(torch.nn.Module):
         ) -> torch.Tensor:
         batch_size, seq_len = x.shape[0], x.shape[-2]
 
-        Q = rearrange(self.q_proj(x), '... seq_len (num_heads d_k) -> ... num_heads seq_len d_k', num_heads=self.num_heads)
-        K = rearrange(self.k_proj(x), '... seq_len (num_heads d_k) -> ... num_heads seq_len d_k', num_heads=self.num_heads)
-        V = rearrange(self.v_proj(x), '... seq_len (num_heads d_k) -> ... num_heads seq_len d_k', num_heads=self.num_heads)
+        with nvtx.range("QKV projection"):
+            Q = rearrange(self.q_proj(x), '... seq_len (num_heads d_k) -> ... num_heads seq_len d_k', num_heads=self.num_heads)
+            K = rearrange(self.k_proj(x), '... seq_len (num_heads d_k) -> ... num_heads seq_len d_k', num_heads=self.num_heads)
+            V = rearrange(self.v_proj(x), '... seq_len (num_heads d_k) -> ... num_heads seq_len d_k', num_heads=self.num_heads)
 
         if self.rope is not None:
             if position is None:
                 position = torch.arange(seq_len, device=x.device)
                 position = rearrange(position, 'seq_len -> 1 1 seq_len') # (batch=1, heads=1, seq_len)
-            Q = self.rope(Q, position)
-            K = self.rope(K, position)
+            with nvtx.range("applying RoPE"):
+                Q = self.rope(Q, position)
+                K = self.rope(K, position)
         
-        mask = torch.tril(torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool)).expand(batch_size, self.num_heads, -1, -1)
+        with nvtx.range("attention with masking"):
+            mask = torch.tril(torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool)).expand(batch_size, self.num_heads, -1, -1)
         
         mha_attention_res = scaled_dot_product_attention(Q, K, V, mask=mask)
-        mha_attention_res = rearrange(mha_attention_res, '... num_heads seq_len d_k -> ... seq_len (num_heads d_k)')
-
-        return self.output_proj(mha_attention_res)
-
+        
+        with nvtx.range("combine heads"):
+            mha_attention_res = rearrange(mha_attention_res, '... num_heads seq_len d_k -> ... seq_len (num_heads d_k)')
+        with nvtx.range("output projection"):
+            res= self.output_proj(mha_attention_res)
+        return res
 
 class TransformerBlock(torch.nn.Module):
     def __init__(self, d_model: int, num_heads: int, d_ff: int, max_seq_len: int = 2048, theta: float = 100000.0,  device=None, dtype=None):
@@ -193,15 +216,24 @@ class TransformerBlock(torch.nn.Module):
 
         self.attn = MultiheadSelfAttention(d_model=d_model, num_heads=num_heads, is_use_rope=True, max_seq_len=max_seq_len, theta=theta, device=device, dtype=dtype)
         self.ln1 = RMSNorm(d_model, device=device, dtype=dtype)
-        # self.ffn = SwiGLU(d_model, d_ff, device=device, dtype=dtype)
-        self.ffn = SwiLU(d_model, d_ff, device=device, dtype=dtype)
+        self.ffn = SwiGLU(d_model, d_ff, device=device, dtype=dtype)
+        # self.ffn = SwiLU(d_model, d_ff, device=device, dtype=dtype)
         self.ln2 = RMSNorm(d_model, device=device, dtype=dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        att_res = x + self.attn(self.ln1(x))
-        return att_res + self.ffn(self.ln2(att_res))
-        # att_res = self.ln1(x + self.attn(x))
-        # return self.ln1(att_res + self.ffn(att_res))
+        with nvtx.range("RMSNorm"):
+            x = self.ln1(x)
+        with nvtx.range("MultiheadSelfAttention"):
+            attn_out = self.attn(x)
+        with nvtx.range("Add Attention Output"):
+            att_res = x + attn_out
+        with nvtx.range("RMSNorm"):
+            att_res = self.ln2(att_res)
+        with nvtx.range("SwiGLU Feed Forward"):
+            ffn_out = self.ffn(att_res)
+        with nvtx.range("Add FFN Output"):
+            res = att_res + ffn_out
+        return res
 
 
 class TransformerLM(torch.nn.Module):
@@ -215,10 +247,14 @@ class TransformerLM(torch.nn.Module):
         self.ln_final = RMSNorm(d_model, device=device, dtype=dtype)
         self.lm_head = Linear(d_model, vocab_size, device=device, dtype=dtype)
     
+    @nvtx.range("TransformerLM forward") 
     def forward(self, x: Int[torch.Tensor, "batch seq_len"]) -> Float[torch.Tensor, "batch seq_len vocab_size"]:
         x = self.token_embeddings(x)
-        for layer in self.layers:
-            x = layer(x)
-        x = self.ln_final(x)
-        logits = self.lm_head(x)
+        for i, layer in enumerate(self.layers):
+            with nvtx.range(f"{i}th TransformerBlock forward"):
+                x = layer(x)
+        with nvtx.range("final layer norm"):
+            x = self.ln_final(x)
+        with nvtx.range("final lm head projection"):
+            logits = self.lm_head(x)
         return logits
