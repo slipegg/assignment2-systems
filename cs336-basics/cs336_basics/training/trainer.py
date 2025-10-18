@@ -116,20 +116,19 @@ def training(
 
         train_loss = training_step(config, train_dataset, model, optimizer)
 
-        if (step - 1) % config.log_interval == 0 or step == config.total_steps:
+        if config.enable_wandb and ((step - 1) % config.log_interval == 0 or step == config.total_steps):
             grad_norm = torch.sqrt(sum(p.grad.data.norm()**2 for p in model.parameters() if p.grad is not None)).item()
-            if config.enable_wandb:
-                wandb.log(
-                    {
-                        "step": step,
-                        "train/loss": train_loss,
-                        "train/learning_rate": lr,
-                        "train/grad_norm": grad_norm,
-                        "train/wallclock_time": time.time() - start_time
-                    }
-                )
-        
-        if (step-1) % config.eval_interval == 0 or step == config.total_steps:
+            wandb.log(
+                {
+                    "step": step,
+                    "train/loss": train_loss,
+                    "train/learning_rate": lr,
+                    "train/grad_norm": grad_norm,
+                    "train/wallclock_time": time.time() - start_time
+                }
+            )
+
+        if config.enable_eval and ((step-1) % config.eval_interval == 0 or step == config.total_steps):
             valid_loss = evaluate(config, valid_dataset, model)
             if config.enable_wandb:
                 wandb.log(
@@ -140,8 +139,8 @@ def training(
                     }
                 )
             print(f"Step {step}: train loss {train_loss:.4f}, valid loss {valid_loss:.4f}")
-        
-        if ((step-1) % config.checkpoint_interval == 0 and step > 1) or step == config.total_steps:
+
+        if config.enable_save_checkpoint and (((step-1) % config.checkpoint_interval == 0 and step > 1) or step == config.total_steps):
             save_path = os.path.join(config.checkpoint_folder, f"{config.checkpoint_prefix}{step}.pt")
             save_checkpoint(model, optimizer, step, save_path)
             print(f"Checkpoint saved to {save_path}")

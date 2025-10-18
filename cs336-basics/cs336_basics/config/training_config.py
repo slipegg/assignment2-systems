@@ -32,10 +32,12 @@ class TrainingConfig():
     is_compile: bool = True  # use torch.compile or not
 
     # evaluation
+    enable_eval: bool = True
     eval_batches: int = 64
     eval_interval: int = 100
 
     # checkpointing
+    enable_save_checkpoint: bool = True
     checkpoint_folder: str = "./checkpoints/"
     checkpoint_prefix: str = "checkpoint_"   
     checkpoint_interval: int = 500
