@@ -210,6 +210,60 @@ class MultiheadSelfAttention(torch.nn.Module):
             res= self.output_proj(mha_attention_res)
         return res
 
+
+class OneHeadSelfAttention(torch.nn.Module):
+    """Single-head self-attention (no num_heads dimension).
+
+    This is similar to MultiheadSelfAttention but keeps the sequence last-dim
+    shape as (..., seq_len, d_model) and does not split/recombine heads.
+    """
+    def __init__(self, d_model: int,
+                 is_use_rope: bool = False,
+                 max_seq_len: int | None = None,
+                 theta: float | None = None,
+                 device=None,
+                 dtype=None):
+        super().__init__()
+
+        self.q_proj = Linear(d_model, d_model, device=device, dtype=dtype)
+        self.k_proj = Linear(d_model, d_model, device=device, dtype=dtype)
+        self.v_proj = Linear(d_model, d_model, device=device, dtype=dtype)
+        self.output_proj = Linear(d_model, d_model, device=device, dtype=dtype)
+
+        if is_use_rope:
+            # For single-head, d_k == d_model
+            self.rope = RotaryPositionalEmbedding(theta=theta, d_k=d_model, max_seq_len=max_seq_len, device=device)
+        else:
+            self.rope = None
+
+    def forward(self, x: torch.Tensor, position: torch.Tensor | None = None) -> torch.Tensor:
+        # x: (..., seq_len, d_model)
+        batch_size, seq_len = x.shape[0], x.shape[-2]
+
+        with nvtx.range("QKV projection (1-head)"):
+            Q = self.q_proj(x)   # (..., seq_len, d_k) where d_k == d_model
+            K = self.k_proj(x)
+            V = self.v_proj(x)
+
+        if self.rope is not None:
+            if position is None:
+                position = torch.arange(seq_len, device=x.device)
+                # token_positions expected shape (..., seq_len); for single-head use (1, seq_len)
+                position = rearrange(position, 'seq_len -> 1 seq_len')
+            with nvtx.range("applying RoPE (1-head)"):
+                Q = self.rope(Q, position)
+                K = self.rope(K, position)
+
+        with nvtx.range("attention with masking (1-head)"):
+            mask = torch.tril(torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool)).expand(batch_size, -1, -1)
+
+        # scaled_dot_product_attention accepts Q/K/V shaped "... seq_len d_k" and mask "... seq_len seq_len"
+        mha_attention_res = scaled_dot_product_attention(Q, K, V, mask=mask)
+
+        with nvtx.range("output projection (1-head)"):
+            res = self.output_proj(mha_attention_res)
+        return res
+
 class TransformerBlock(torch.nn.Module):
     def __init__(self, d_model: int, num_heads: int, d_ff: int, max_seq_len: int = 2048, theta: float = 100000.0,  device=None, dtype=None):
         super().__init__()

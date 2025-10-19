@@ -111,3 +111,212 @@ Profile your forward pass, backward pass, and optimizer step using nsys with eac
     - 由于softmax 需要对每行做 sum（归一化），涉及跨线程块的 reduction 或多步局部归约，带来同步/内存流量开销。
     - softmax 操作常常分成很多小 kernel（或单个 kernel 但并行度/算量相对较低），导致 kernel 启动/调度开销在总时间里占比变大。
 
+# Problem (mixed_precision_accumulation): 1 point
+
+Run the following code and commment on the (accuracy of the) results. 
+
+```python
+s = torch.tensor(0,dtype=torch.float32) 
+for i in range(1000): 
+    s += torch.tensor(0.01,dtype=torch.float32) 
+print(s)  
+
+s = torch.tensor(0,dtype=torch.float16) 
+for i in range(1000): 
+    s += torch.tensor(0.01,dtype=torch.float16) 
+print(s)  
+
+s = torch.tensor(0,dtype=torch.float32) 
+for i in range(1000): 
+    s += torch.tensor(0.01,dtype=torch.float16) 
+print(s)
+
+s = torch.tensor(0,dtype=torch.float32) 
+for i in range(1000): 
+    x = torch.tensor(0.01,dtype=torch.float16) 
+    s += x.type(torch.float32)
+print(s)
+```
+
+运行结果如下：
+
+```bash
+tensor(10.0001)
+tensor(9.9531, dtype=torch.float16)
+tensor(10.0021)
+tensor(10.0021)
+```
+
+可以看到全float32是精度最高的，而全float16的精度最低，少了0.0469。混合精度的两种写法结果是一样的，精度也比全float16高，和全float32相比少了0.0020。关键在于使用float32进行累加，可以有效减少由于精度不足带来的累积误差，从而提升最终结果的准确性。
+
+# Problem (benchmarking_mixed_precision): 2 points
+
+(a) Consider the following model ToyModel. Suppose we are training the model on a GPU and that the model parameters are originally in FP32. We’d like to use autocasting mixed precision with FP16. What are the data types of:  • the model parameters within the autocast context,  • the output of the first feed-forward layer (ToyModel.fc1),  • the output of layer norm (ToyModel.ln),  • the model’s predicted logits,  • the loss,  • and the model’s gradients?
+
+使用如下的代码进行验证：
+
+```python
+class ToyModel(torch.nn.Module):
+    def __init__(self, in_features: int, out_features: int):
+        super().__init__()
+        self.fc1 = torch.nn.Linear(in_features, 10, bias=False)
+        self.ln = torch.nn.LayerNorm(10)
+        self.fc2 = torch.nn.Linear(10, out_features, bias=False)
+        self.relu = torch.nn.ReLU()
+
+    def forward(self, x):
+        x = self.relu(self.fc1(x))
+        x = self.ln(x)
+        x = self.fc2(x)
+        return x
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+model = ToyModel(16, 4).to(device)
+x = torch.randn(2, 16, device=device)
+
+# 打印参数 dtype（参数通常仍为 float32）
+print("Parameter dtypes:")
+for n, p in model.named_parameters():
+    print(f"  {n}: {p.dtype}")
+
+# 注册 leaf-module 的 forward hook，用于打印输出 dtype
+hooks = []
+def fwd_hook(module, inp, out):
+    def fmt(t):
+        return f"dtype={getattr(t,'dtype',None)}, device={getattr(t,'device',None)}, shape={getattr(t,'shape',None)}"
+    if isinstance(out, (tuple, list)):
+        info = ", ".join(fmt(o) for o in out)
+    else:
+        info = fmt(out)
+    print(f"[FWD] {module.__class__.__name__}: {info}")
+
+def bwd_hook(module, grad_input, grad_output):
+    def fmt(t):
+        return f"dtype={getattr(t,'dtype',None)}, device={getattr(t,'device',None)}, shape={getattr(t,'shape',None)}"
+    gin = ", ".join(fmt(g) for g in grad_input) if isinstance(grad_input, (tuple, list)) else fmt(grad_input)
+    gout = ", ".join(fmt(g) for g in grad_output) if isinstance(grad_output, (tuple, list)) else fmt(grad_output)
+    print(f"[BWD] {module.__class__.__name__}: grad_input=[{gin}] grad_output=[{gout}]")
+
+for name, m in model.named_modules():
+    if len(list(m.children())) == 0:
+        hooks.append(m.register_forward_hook(fwd_hook))
+        hooks.append(m.register_full_backward_hook(bwd_hook))
+
+
+# 在 autocast 下运行并打印最终输出 dtype
+with torch.autocast(device_type="cuda", dtype=torch.float16):
+    y = model(x)
+    print("Output y dtype:", y.dtype, "device:", y.device)
+    print("="*60)
+    loss = y.sum()
+    print("Loss dtype:", loss.dtype, "device:", loss.device)
+    print("="*60)
+    loss.backward()
+    print("="*60)
+    print("Parameter dtypes:")
+    for n, p in model.named_parameters():
+        print(f"  {n}: {p.dtype}")
+    print("Gradient dtypes:")
+    for n, p in model.named_parameters():
+        print(f"  {n}: {p.grad.dtype}")
+
+# 清理 hooks
+for h in hooks:
+    h.remove()
+```
+
+运行结果如下：
+
+```text
+Parameter dtypes:
+  fc1.weight: torch.float32
+  ln.weight: torch.float32
+  ln.bias: torch.float32
+  fc2.weight: torch.float32
+[FWD] Linear: dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 10])
+[FWD] ReLU: dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 10])
+[FWD] LayerNorm: dtype=torch.float32, device=cuda:0, shape=torch.Size([2, 10])
+[FWD] Linear: dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 4])
+Output y dtype: torch.float16 device: cuda:0
+============================================================
+Loss dtype: torch.float32 device: cuda:0
+============================================================
+[BWD] Linear: grad_input=[dtype=torch.float32, device=cuda:0, shape=torch.Size([2, 10])] grad_output=[dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 4])]
+[BWD] LayerNorm: grad_input=[dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 10])] grad_output=[dtype=torch.float32, device=cuda:0, shape=torch.Size([2, 10])]
+[BWD] ReLU: grad_input=[dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 10])] grad_output=[dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 10])]
+[BWD] Linear: grad_input=[dtype=None, device=None, shape=None] grad_output=[dtype=torch.float16, device=cuda:0, shape=torch.Size([2, 10])]
+============================================================
+Parameter dtypes:
+  fc1.weight: torch.float32
+  ln.weight: torch.float32
+  ln.bias: torch.float32
+  fc2.weight: torch.float32
+Gradient dtypes:
+  fc1.weight: torch.float32
+  ln.weight: torch.float32
+  ln.bias: torch.float32
+  fc2.weight: torch.float32
+```
+
+可以看到结果如下：
+* 模型参数：float32
+* 第一层全连接层Linear输出：float16
+* 层归一化LayerNorm输出：float32
+* 模型预测logits输出：float16
+* loss：float32
+* 模型梯度计算过程：float16
+* 模型梯度最终存储：float32
+
+(b) You should have seen that FP16 mixed precision autocasting treats the layer normalization layer differently than the feed-forward layers. What parts of layer normalization are sensitive to mixed precision? If we use BF16 instead of FP16, do we still need to treat layer normalization differently? Why or why not?
+
+在layer normalization中，计算均值和方差的部分对数值精度比较敏感，因为这些统计量需要较高的精度来避免数值不稳定性，特别是在输入数据范围较大或分布不均匀的情况下。如果使用BF16（bfloat16）代替FP16，由于BF16具有更大的指数范围，可以更好地表示非常大或非常小的数值，因此在某些情况下可能不需要像FP16那样特别处理层归一化。不过实际测试下来，pytorch依然使用了更高精度的数据类型（如float32）。
+
+(c) Modify your benchmarking script to optionally run the model using mixed precision with BF16. Time the forward and backward passes with and without mixed-precision for each language model size described in §1.1.2. Compare the results of using full vs. mixed precision, and comment on any trends as model size changes. You may find the nullcontext no-op context manager to be useful.
+
+由于使用的机器是P40 GPU，不支持bfloat16混合精度训练，所以这里实验发现使用的显存和计算时间反而还都变大了。理论上来说，bfloat16混合精度应该会减少显存使用并加快计算速度，尤其是在较大模型上，因为bfloat16可以更高效地利用GPU的计算资源和内存带宽。
+
+# Problem (memory_profiling): 4 points
+
+查看文档：<https://xeh61jru4u.feishu.cn/docx/SDRQdeSMBoFPjgx4CLHcoslNnTb>
+
+# Problem (pytorch_attention): 2 points
+
+(a) Benchmark your attention implementation at different scales. Write a script that will:  (a) Fix the batch size to 8 and don’t use multihead attention (i.e. remove the head dimension).  (b) Iterate through the cartesian product of [16, 32, 64, 128] for the head embedding dimension dmodel, and [256, 1024, 4096, 8192, 16384] for the sequence length.  (c) Create random inputs Q, K, V for the appropriate size.  (d) Time 100 forward passes through attention using the inputs.  (e) Measure how much memory is in use before the backward pass starts, and time 100 backward passes.  (f) Make sure to warm up, and to call torch.cuda.synchronize() after each forward/backward pass.
+
+运行结果如下：
+
+| d_model | max_seq_len | Forward Mean (ms) | Forward Std (ms) | Backward Mean (ms) | Backward Std (ms) | Backward/Forward |
+|:--------:|:------------:|:-----------------:|:----------------:|:------------------:|:-----------------:|:----------------:|
+| 16 | 256 | 1.27 | 0.02 | 1.98 | 0.06 | 1.56 |
+| 16 | 1024 | 3.46 | 0.04 | 7.10 | 0.04 | 2.05 |
+| 16 | 4096 | 42.74 | 0.09 | 100.40 | 0.16 | 2.35 |
+| 16 | 8192 | 175.69 | 0.13 | 407.18 | 0.22 | 2.32 |
+| 16 | 16384 | OOM (failed) | — | OOM (failed) | — | — |
+| 32 | 256 | 1.27 | 0.02 | 2.62 | 0.06 | 2.06 |
+| 32 | 1024 | 3.44 | 0.03 | 7.10 | 0.07 | 2.06 |
+| 32 | 4096 | 43.16 | 0.10 | 94.86 | 0.14 | 2.20 |
+| 32 | 8192 | 177.17 | 0.11 | 381.64 | 0.16 | 2.15 |
+| 32 | 16384 | OOM (failed) | — | OOM (failed) | — | — |
+| 64 | 256 | 1.26 | 0.02 | 1.73 | 0.05 | 1.37 |
+| 64 | 1024 | 3.52 | 0.03 | 7.18 | 0.07 | 2.04 |
+| 64 | 4096 | 44.21 | 0.05 | 97.67 | 0.13 | 2.21 |
+| 64 | 8192 | 181.58 | 0.17 | 391.02 | 0.22 | 2.15 |
+| 64 | 16384 | OOM (failed) | — | OOM (failed) | — | — |
+| 128 | 256 | 1.33 | 0.04 | 1.86 | 0.12 | 1.40 |
+| 128 | 1024 | 3.82 | 0.03 | 7.79 | 0.07 | 2.04 |
+| 128 | 4096 | 46.21 | 0.06 | 102.64 | 0.18 | 2.22 |
+| 128 | 8192 | 190.82 | 0.86 | 408.15 | 0.90 | 2.14 |
+| 128 | 16384 | OOM (failed) | — | OOM (failed) | — | — |
+
+注意到一个点，大多数context length从4096翻倍变为8192的时候，时间都是直接翻4倍。说明这时上下文长度这一相关维度成为最关键的因素。
+
+显存不足（22.5GB）的最小配置为：d_model=16, seq_len=16384。
+
+观察d_model=64, max_seq_len=8192的条件下，forward最高显存占用是13.2GB，backward最高显存占用是16.6GB。
+
+# Problem (torch_compile): 2 points
+
+因为P40架构太老了，导致torch.compile 的底层编译器（Triton）不支持它，所以先跳过这部分。
+
+
